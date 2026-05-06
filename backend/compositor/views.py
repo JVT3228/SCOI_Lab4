@@ -159,13 +159,24 @@ def apply_binarization(request):
         return Response({'error': str(e)}, status=500)
     
 
-def gaussian_kernel(size: int, sigma: float = 3.0):
-    if size % 2 == 0:
-        size += 1
-    ax = np.linspace(-(size - 1) / 2., (size - 1) / 2., size)
-    xx, yy = np.meshgrid(ax, ax)
-    kernel = np.exp(-0.5 * (np.square(xx) + np.square(yy)) / np.square(sigma))
-    return (kernel / np.sum(kernel)).astype(np.float32)
+def gaussian_kernel(height: int = 13, width: int = 13, sigma: float = 3.0) -> np.ndarray:
+    if height % 2 == 0:
+        height += 1
+    if width % 2 == 0:
+        width += 1
+
+    rh = (height - 1) // 2
+    rw = (width - 1) // 2
+
+    y = np.arange(-rh, rh + 1, dtype=np.float64)
+    x = np.arange(-rw, rw + 1, dtype=np.float64)
+    
+    yy, xx = np.meshgrid(y, x, indexing='ij')
+
+    kernel = np.exp(-(xx**2 + yy**2) / (2.0 * sigma**2))
+    kernel /= (2.0 * np.pi * sigma**2)
+    kernel /= kernel.sum()
+    return kernel.astype(np.float32)
 
 
 def quickselect(arr, k):
@@ -194,7 +205,7 @@ def partition(arr, left, right, pivot_idx):
     return store_idx
 
 
-def apply_linear_filter(img_arr: np.ndarray, kernel: np.ndarray):
+def apply_linear_filter(img_arr: np.ndarray, kernel: np.ndarray) -> np.ndarray:
     h, w = img_arr.shape[:2]
     kh, kw = kernel.shape
     pad_h = kh // 2
@@ -203,28 +214,31 @@ def apply_linear_filter(img_arr: np.ndarray, kernel: np.ndarray):
     padded = np.pad(img_arr, ((pad_h, pad_h), (pad_w, pad_w), (0, 0)), mode='reflect')
     result = np.zeros_like(img_arr, dtype=np.float32)
 
-    for y in range(h):
-        for x in range(w):
-            window = padded[y:y+kh, x:x+kw]
-            result[y, x] = np.sum(window * kernel[..., np.newaxis], axis=(0, 1))
+    for c in range(3):
+        for y in range(h):
+            for x in range(w):
+                window = padded[y:y + kh, x:x + kw, c]
+                conv_val = np.sum(window * kernel)
+                result[y, x, c] = conv_val
 
     return np.clip(result, 0, 255).astype(np.uint8)
 
 
-def apply_median_filter(img_arr: np.ndarray, window_size: int = 5):
-    if window_size % 2 == 0:
-        window_size += 1
+def apply_median_filter(img_arr: np.ndarray, window_h: int = 5, window_w: int = 5):
+    if window_h % 2 == 0: window_h += 1
+    if window_w % 2 == 0: window_w += 1
     h, w = img_arr.shape[:2]
-    pad = window_size // 2
-    padded = np.pad(img_arr, ((pad, pad), (pad, pad), (0, 0)), mode='reflect')
-    result = np.zeros_like(img_arr)
+    pad_h, pad_w = window_h // 2, window_w // 2
+    padded = np.pad(img_arr, ((pad_h, pad_h), (pad_w, pad_w), (0, 0)), mode='reflect')
+    result = np.zeros_like(img_arr, dtype=np.uint8)
+    k = (window_h * window_w) // 2
 
     for y in range(h):
         for x in range(w):
             for c in range(3):
-                window = padded[y:y+window_size, x:x+window_size, c].flatten()
-                result[y, x, c] = quickselect(window, len(window) // 2)
-    return result.astype(np.uint8)
+                window = padded[y:y+window_h, x:x+window_w, c].ravel()
+                result[y, x, c] = quickselect(window, k)
+    return result
 
 
 @api_view(['POST'])
@@ -241,23 +255,28 @@ def apply_filter(request):
         start = time.time()
 
         if filter_type == 'linear':
-            size = int(params.get('size', 5))
-            sigma = float(params.get('sigma', 1.5))
-            kernel = gaussian_kernel(size, sigma)
+            height = int(params.get('height', 13))
+            width = int(params.get('width', 13))
+            sigma = float(params.get('sigma', 3.0))
+            kernel = gaussian_kernel(height, width, sigma)
             filtered = apply_linear_filter(arr, kernel)
         elif filter_type == 'median':
-            size = int(params.get('size', 5))
-            filtered = apply_median_filter(arr, size)
+            height = int(params.get('height', 5))
+            width = int(params.get('width', 5))
+            filtered = apply_median_filter(arr, height, width)
         else:
             return Response({'error': 'Неизвестный тип фильтра'}, status=400)
 
-        print(f"✅ Фильтрация {filter_type} (size={size}) завершилась за {time.time() - start:.2f} сек.")
+        print(f"✅ {filter_type.upper()} фильтр {height}×{width} — {time.time()-start:.3f} сек")
 
         buffered = io.BytesIO()
         Image.fromarray(filtered).save(buffered, format='PNG')
         new_b64 = base64.b64encode(buffered.getvalue()).decode()
 
-        return Response({'image': f'data:image/png;base64,{new_b64}'})
+        return Response({
+            'image': f'data:image/png;base64,{new_b64}',
+            'kernel_size': f"{height}×{width}"
+        })
 
     except Exception as e:
         import traceback
